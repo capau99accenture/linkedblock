@@ -1,0 +1,684 @@
+// ProofCareer — data model (demo).
+// - UUIDs everywhere off-chain, dates stored in UTC, money in integer minor units (cents).
+// - SQLite is used for the standalone demo. The schema avoids SQLite-only features so it can
+//   be moved to PostgreSQL by switching the provider + driver adapter (see README).
+// - Personal data, evidence, nonces and Merkle paths NEVER leave this database.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "sqlite"
+}
+
+// ───────────────────────────── Enums ─────────────────────────────
+
+enum UserRole {
+  CANDIDATE
+  ORG_MEMBER
+  REVIEWER
+  PLATFORM_ADMIN
+}
+
+enum UserStatus {
+  ACTIVE
+  SUSPENDED
+  ERASED
+}
+
+enum IdentityStatus {
+  UNVERIFIED
+  VERIFIED_SIMULATED
+}
+
+enum ProfileVisibility {
+  PRIVATE
+  RECRUITERS
+}
+
+enum KybStatus {
+  PENDING
+  NEEDS_INFO
+  APPROVED
+  REJECTED
+  SUSPENDED
+}
+
+enum Plan {
+  FREE
+  STARTER
+  PRO
+  ENTERPRISE
+}
+
+enum MembershipRole {
+  EMPLOYER_ADMIN
+  HR_ISSUER
+  RECRUITER
+}
+
+enum MembershipStatus {
+  ACTIVE
+  INVITED
+  REVOKED
+}
+
+enum ClaimStatus {
+  DECLARED
+  PENDING
+  NEEDS_INFO
+  VERIFIED
+  REJECTED
+}
+
+enum VerificationMethod {
+  HR_ATTESTATION
+  CORPORATE_EMAIL
+  DOCUMENT_REVIEW
+}
+
+enum EvidenceType {
+  EMPLOYMENT_CERTIFICATE
+  EMPLOYMENT_CONTRACT
+  WORK_HISTORY_REPORT
+}
+
+enum RequestStatus {
+  PENDING
+  AWAITING_EMPLOYER
+  NEEDS_INFO
+  APPROVED
+  REJECTED
+  CANCELLED
+}
+
+enum CredentialStatus {
+  ACTIVE
+  SUPERSEDED
+  REVOKED
+}
+
+enum AnchorStatus {
+  PENDING
+  SUBMITTED
+  CONFIRMED
+  FAILED
+}
+
+enum JobStatus {
+  DRAFT
+  IN_REVIEW
+  PUBLISHED
+  PAUSED
+  CLOSED
+  EXPIRED
+  REJECTED
+}
+
+enum WorkMode {
+  REMOTE
+  HYBRID
+  ONSITE
+}
+
+enum ContractType {
+  PERMANENT
+  TEMPORARY
+  FREELANCE
+  INTERNSHIP
+}
+
+enum SalaryPeriod {
+  YEAR
+  MONTH
+  HOUR
+}
+
+enum ApplicationStatus {
+  SUBMITTED
+  RECEIVED
+  REVIEWING
+  INTERVIEW
+  OFFER
+  REJECTED
+  WITHDRAWN
+  HIRED
+}
+
+enum DisputeStatus {
+  OPEN
+  RESOLVED_CORRECTED
+  RESOLVED_UPHELD
+  REJECTED
+}
+
+enum ReportTarget {
+  JOB
+  APPLICATION
+  ORGANIZATION
+}
+
+enum ReportStatus {
+  OPEN
+  ACTION_TAKEN
+  DISMISSED
+}
+
+enum PrivacyRequestType {
+  ACCESS
+  RECTIFICATION
+  ERASURE
+  PORTABILITY
+  RESTRICTION
+  OBJECTION
+}
+
+enum PrivacyRequestStatus {
+  RECEIVED
+  IN_PROGRESS
+  COMPLETED
+  REJECTED
+}
+
+enum OutboxStatus {
+  PENDING
+  SENT
+  FAILED
+}
+
+// ───────────────────────────── Identity & tenancy ─────────────────────────────
+
+model User {
+  id                String         @id @default(uuid())
+  role              UserRole
+  email             String         @unique
+  name              String
+  status            UserStatus     @default(ACTIVE)
+  identityStatus    IdentityStatus @default(UNVERIFIED)
+  identityCheckedAt DateTime?
+  isDemo            Boolean        @default(true)
+  createdAt         DateTime       @default(now())
+
+  profile          Profile?
+  memberships      Membership[]
+  claims           Claim[]               @relation("ClaimSubject")
+  credentials      Credential[]          @relation("CredentialSubject")
+  issued           Credential[]          @relation("CredentialIssuer")
+  applications     Application[]
+  shareGrants      ShareGrant[]
+  notifications    Notification[]
+  privacyRequests  PrivacyRequest[]
+  assignedReviews  VerificationRequest[] @relation("RequestReviewer")
+  ownedJobs        Job[]                 @relation("JobOwner")
+  disputesOpened   Dispute[]             @relation("DisputeOpener")
+  reports          Report[]              @relation("Reporter")
+}
+
+model Profile {
+  userId          String            @id
+  displayName     String
+  headline        String            @default("")
+  bio             String            @default("")
+  location        String            @default("")
+  /// string[]
+  skills          Json
+  /// { name: string; level: string }[] (self-declared)
+  languages       Json
+  /// Private preferences: { salaryExpectation?: number (minor units), currency, availabilityDays?, workModes: WorkMode[] }
+  preferences     Json
+  visibility      ProfileVisibility @default(PRIVATE)
+  /// Job-search status is never public by default.
+  openToWorkPublic Boolean          @default(false)
+  updatedAt       DateTime          @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model Organization {
+  id                 String       @id @default(uuid())
+  legalName          String
+  country            String
+  registrationId     String
+  domain             String
+  representativeName String
+  representativeEmail String
+  kybStatus          KybStatus    @default(PENDING)
+  kybNote            String?
+  plan               Plan         @default(FREE)
+  createdAt          DateTime     @default(now())
+  reviewedAt         DateTime?
+
+  memberships Membership[]
+  jobs        Job[]
+  claims      Claim[]
+  credentials Credential[]
+  requests    VerificationRequest[]
+  applications Application[]
+
+  @@unique([country, registrationId])
+  @@index([domain])
+}
+
+model Membership {
+  id        String           @id @default(uuid())
+  userId    String
+  orgId     String
+  role      MembershipRole
+  /// Explicit, separate authorization to issue credentials (needed for recruiters).
+  canIssue  Boolean          @default(false)
+  status    MembershipStatus @default(ACTIVE)
+  createdAt DateTime         @default(now())
+
+  user User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  org  Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, orgId])
+  @@index([orgId])
+}
+
+// ───────────────────────────── Claims, evidence, verification ─────────────────────────────
+
+model Claim {
+  id             String      @id @default(uuid())
+  subjectId      String
+  orgId          String?
+  employerLabel  String
+  employerDomain String?
+  role           String
+  startDate      DateTime
+  endDate        DateTime?
+  description    String      @default("")
+  status         ClaimStatus @default(DECLARED)
+  createdAt      DateTime    @default(now())
+  updatedAt      DateTime    @updatedAt
+
+  subject     User                  @relation("ClaimSubject", fields: [subjectId], references: [id], onDelete: Cascade)
+  org         Organization?         @relation(fields: [orgId], references: [id])
+  evidence    Evidence[]
+  requests    VerificationRequest[]
+  credentials Credential[]
+
+  @@index([subjectId])
+  @@index([orgId])
+}
+
+model Evidence {
+  id               String       @id @default(uuid())
+  claimId          String
+  requestId        String?
+  type             EvidenceType
+  label            String
+  /// Fields this evidence can support, e.g. ["employer","startDate","endDate"]
+  supportsFields   Json
+  /// Private object-store reference. Never returned by any API or rendered to recruiters.
+  privateObjectRef String
+  synthetic        Boolean      @default(true)
+  retentionUntil   DateTime?
+  deletedAt        DateTime?
+  createdAt        DateTime     @default(now())
+
+  claim   Claim                @relation(fields: [claimId], references: [id], onDelete: Cascade)
+  request VerificationRequest? @relation(fields: [requestId], references: [id])
+
+  @@index([claimId])
+}
+
+model VerificationRequest {
+  id              String             @id @default(uuid())
+  claimId         String
+  subjectId       String
+  method          VerificationMethod
+  /// Fields the candidate asked to verify
+  requestedFields Json
+  /// Fields finally approved (subset of requested & allowed by method/evidence)
+  approvedFields  Json?
+  status          RequestStatus      @default(PENDING)
+  reason          String?
+  /// Assigned document reviewer (platform) — reviewers only see assigned requests.
+  reviewerId      String?
+  /// Employer expected to attest (HR method).
+  targetOrgId     String?
+  /// Mock invitation address when the employer is not registered yet.
+  inviteEmail     String?
+  /// Corporate email address being proven (email method). OTP is stored hashed only.
+  corporateEmail  String?
+  otpHash         String?
+  otpExpiresAt    DateTime?
+  otpAttempts     Int                @default(0)
+  decidedById     String?
+  decidedAt       DateTime?
+  createdAt       DateTime           @default(now())
+  updatedAt       DateTime           @updatedAt
+
+  claim     Claim         @relation(fields: [claimId], references: [id], onDelete: Cascade)
+  reviewer  User?         @relation("RequestReviewer", fields: [reviewerId], references: [id])
+  targetOrg Organization? @relation(fields: [targetOrgId], references: [id])
+  evidence  Evidence[]
+  credentials Credential[]
+
+  @@index([subjectId])
+  @@index([targetOrgId, status])
+  @@index([reviewerId, status])
+}
+
+model Credential {
+  id               String             @id @default(uuid())
+  claimId          String
+  subjectId        String
+  requestId        String?
+  issuerOrgId      String?
+  issuerUserId     String
+  issuerLabel      String
+  method           VerificationMethod
+  version          Int                @default(1)
+  supersedesId     String?            @unique
+  /// Scoped verified fields, e.g. { employer, role, startDate, endDate } or { emailDomain }
+  verifiedFields   Json
+  /// Canonical JSON of the signed payload. Never logged.
+  signedPayload    String
+  signature        String
+  keyId            String
+  issuedAt         DateTime           @default(now())
+  expiresAt        DateTime?
+  status           CredentialStatus   @default(ACTIVE)
+  /// Candidate can hide a credential from shares and the public view.
+  hidden           Boolean            @default(false)
+  revokedAt        DateTime?
+  /// Private reason, never published.
+  revocationReason String?
+
+  claim      Claim                @relation(fields: [claimId], references: [id], onDelete: Cascade)
+  subject    User                 @relation("CredentialSubject", fields: [subjectId], references: [id], onDelete: Cascade)
+  issuer     User                 @relation("CredentialIssuer", fields: [issuerUserId], references: [id])
+  issuerOrg  Organization?        @relation(fields: [issuerOrgId], references: [id])
+  request    VerificationRequest? @relation(fields: [requestId], references: [id])
+  supersedes Credential?          @relation("CredentialLineage", fields: [supersedesId], references: [id])
+  supersededBy Credential?        @relation("CredentialLineage")
+  proof      CredentialProof?
+  disputes   Dispute[]
+
+  @@index([subjectId])
+  @@index([claimId])
+  @@index([issuerOrgId])
+}
+
+// ───────────────────────────── Ledger (mock by default) ─────────────────────────────
+
+model LedgerAnchor {
+  id          String       @id @default(uuid())
+  batchId     String       @unique
+  root        String       @unique
+  leafCount   Int
+  txHash      String?
+  blockNumber Int?
+  status      AnchorStatus @default(PENDING)
+  attempts    Int          @default(0)
+  lastError   String?
+  network     String       @default("mock-ledger")
+  simulated   Boolean      @default(true)
+  createdAt   DateTime     @default(now())
+  submittedAt DateTime?
+  confirmedAt DateTime?
+
+  proofs CredentialProof[]
+}
+
+/// Private inclusion data. Never on chain, never shown to recruiters by default.
+model CredentialProof {
+  credentialId String        @id
+  anchorId     String?
+  nonce        String
+  commitment   String        @unique
+  leafIndex    Int?
+  /// [{ position: "left" | "right", hash: string }]
+  merklePath   Json?
+  createdAt    DateTime      @default(now())
+
+  credential Credential    @relation(fields: [credentialId], references: [id], onDelete: Cascade)
+  anchor     LedgerAnchor? @relation(fields: [anchorId], references: [id])
+
+  @@index([anchorId])
+}
+
+/// Simulated chain state used by MockLedger (stands in for the AnchorRegistry contract).
+/// root is unique, like the contract's "unique batch root" rule.
+model MockChainTx {
+  txHash      String   @id
+  root        String   @unique
+  blockNumber Int      @unique
+  createdAt   DateTime @default(now())
+}
+
+// ───────────────────────────── Jobs & applications ─────────────────────────────
+
+model Job {
+  id           String       @id @default(uuid())
+  orgId        String
+  ownerId      String
+  title        String
+  description  String
+  salaryMin    Int
+  salaryMax    Int
+  currency     String       @default("EUR")
+  period       SalaryPeriod @default(YEAR)
+  location     String
+  workMode     WorkMode
+  contract     ContractType
+  /// Objective requirements: [{ id, kind, label, ... }]
+  requirements Json
+  /// string[]
+  skills       Json
+  /// Essential extra questions: [{ id, label }]
+  questions    Json
+  expiresAt    DateTime
+  status       JobStatus    @default(DRAFT)
+  reviewNote   String?
+  publishedAt  DateTime?
+  createdAt    DateTime     @default(now())
+  updatedAt    DateTime     @updatedAt
+
+  org          Organization  @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  owner        User          @relation("JobOwner", fields: [ownerId], references: [id])
+  applications Application[]
+
+  @@index([orgId, status])
+  @@index([status])
+}
+
+model Application {
+  id             String            @id @default(uuid())
+  jobId          String
+  candidateId    String
+  orgId          String
+  /// Frozen copy of exactly what the candidate chose to share. Immutable in the normal workflow.
+  sharedSnapshot Json
+  status         ApplicationStatus @default(SUBMITTED)
+  submittedAt    DateTime          @default(now())
+  updatedAt      DateTime          @updatedAt
+  retentionUntil DateTime?
+  /// Client-provided idempotency key — a replayed submission returns the same receipt.
+  idempotencyKey String            @unique
+  /// "jobId:candidateId" while active, NULL once withdrawn: at most one active application.
+  activeKey      String?           @unique
+  receiptHash    String
+  withdrawnAt    DateTime?
+  redactedAt     DateTime?
+
+  job       Job                  @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  candidate User                 @relation(fields: [candidateId], references: [id], onDelete: Cascade)
+  org       Organization         @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  events    ApplicationEvent[]
+  notes     ApplicationNote[]
+  messages  ApplicationMessage[]
+
+  @@index([orgId, status])
+  @@index([candidateId])
+  @@index([jobId])
+}
+
+model ApplicationEvent {
+  id            String            @id @default(uuid())
+  applicationId String
+  actorId       String?
+  status        ApplicationStatus
+  createdAt     DateTime          @default(now())
+
+  application Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+
+  @@index([applicationId])
+}
+
+/// Internal recruiter notes. Never visible to the candidate.
+model ApplicationNote {
+  id            String   @id @default(uuid())
+  applicationId String
+  authorId      String
+  body          String
+  createdAt     DateTime @default(now())
+
+  application Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+
+  @@index([applicationId])
+}
+
+/// Candidate-visible messages, separate from internal notes.
+model ApplicationMessage {
+  id            String   @id @default(uuid())
+  applicationId String
+  authorId      String
+  fromOrg       Boolean
+  body          String
+  createdAt     DateTime @default(now())
+
+  application Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+
+  @@index([applicationId])
+}
+
+// ───────────────────────────── Trust & safety, privacy, ops ─────────────────────────────
+
+model Dispute {
+  id              String        @id @default(uuid())
+  credentialId    String
+  openedById      String
+  reason          String
+  /// Optional requested correction, e.g. { role: "...", endDate: "..." }
+  requestedChange Json?
+  status          DisputeStatus @default(OPEN)
+  resolution      String?
+  resolvedById    String?
+  createdAt       DateTime      @default(now())
+  resolvedAt      DateTime?
+
+  credential Credential @relation(fields: [credentialId], references: [id], onDelete: Cascade)
+  openedBy   User       @relation("DisputeOpener", fields: [openedById], references: [id], onDelete: Cascade)
+
+  @@index([credentialId])
+  @@index([status])
+}
+
+model Report {
+  id         String       @id @default(uuid())
+  reporterId String
+  targetType ReportTarget
+  targetId   String
+  reason     String
+  details    String       @default("")
+  status     ReportStatus @default(OPEN)
+  resolution String?
+  createdAt  DateTime     @default(now())
+  resolvedAt DateTime?
+
+  reporter User @relation("Reporter", fields: [reporterId], references: [id], onDelete: Cascade)
+
+  @@index([targetType, targetId])
+  @@index([status])
+}
+
+model AuditEvent {
+  id         String   @id @default(uuid())
+  actorId    String?
+  action     String
+  targetType String
+  targetId   String?
+  orgId      String?
+  /// Non-sensitive metadata only (never evidence, OTP, signed payloads or secrets).
+  metadata   Json?
+  createdAt  DateTime @default(now())
+
+  @@index([orgId])
+  @@index([createdAt])
+}
+
+model ShareGrant {
+  id            String    @id @default(uuid())
+  ownerId       String
+  /// SHA-256 of the bearer token; the raw token is shown once to the owner.
+  tokenHash     String    @unique
+  label         String
+  /// string[] of credential ids
+  credentialIds Json
+  expiresAt     DateTime
+  revokedAt     DateTime?
+  lastAccessAt  DateTime?
+  accessCount   Int       @default(0)
+  createdAt     DateTime  @default(now())
+
+  owner User @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+
+  @@index([ownerId])
+}
+
+model Notification {
+  id        String    @id @default(uuid())
+  userId    String
+  title     String
+  body      String
+  link      String?
+  readAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, readAt])
+}
+
+/// Transactional outbox: simulated e-mails and ledger anchoring jobs.
+model Outbox {
+  id             String       @id @default(uuid())
+  type           String
+  toAddress      String?
+  subject        String?
+  body           String?
+  payload        Json?
+  status         OutboxStatus @default(PENDING)
+  attempts       Int          @default(0)
+  lastError      String?
+  idempotencyKey String?      @unique
+  createdAt      DateTime     @default(now())
+  processedAt    DateTime?
+
+  @@index([type, status])
+}
+
+model PrivacyRequest {
+  id          String               @id @default(uuid())
+  userId      String
+  type        PrivacyRequestType
+  status      PrivacyRequestStatus @default(RECEIVED)
+  details     String               @default("")
+  response    String?
+  createdAt   DateTime             @default(now())
+  completedAt DateTime?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([status])
+}
+
+model DemoSetting {
+  key   String @id
+  value String
+}
